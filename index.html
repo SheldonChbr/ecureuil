@@ -1120,11 +1120,32 @@ function monthsBetween(a, b){ // nombre de mois de a à b, les deux inclus
 }
 function monthShort(mk){ const [y, m] = mk.split('-').map(Number); return MONTHS_SHORT[m - 1] + ' ' + y; }
 
-/* Charge / revenu récurrent : { start, end?, pauses?:[{from,to}], amounts } (mois inclus). */
-function pauseAt(item, mk){ return (item.pauses || []).find(p => p.from <= mk && mk <= p.to) || null; }
+/* Charge / revenu récurrent : { start, end?, pauses?:[{from,to}], amounts } (mois inclus).
+   end = dernier mois SANS compter les pauses : (end − start + 1) = nombre de prélèvements.
+   Chaque mois de pause repousse donc la fin réelle d'un mois (cf. realEnd). */
+function pauseIn(pauses, mk){ return (pauses || []).find(p => p.from <= mk && mk <= p.to) || null; }
+function pauseAt(item, mk){ return pauseIn(item.pauses, mk); }
+/* Nombre de mois prélevés (hors pause) entre a et b inclus. */
+function activeMonths(a, b, pauses){
+  let n = 0;
+  for(let m = a; m <= b; m = addMonthsKey(m, 1)) if(!pauseIn(pauses, m)) n++;
+  return n;
+}
+/* Dernier mois réel d'une durée limitée, pauses comprises ('' si pour toujours). */
+function realEnd(start, end, pauses){
+  if(!end) return '';
+  const count = monthsBetween(start, end);
+  if(count < 1 || !(pauses || []).length) return end;
+  let m = start, n = 0;
+  for(let guard = 0; guard < 2400; guard++, m = addMonthsKey(m, 1)){
+    if(!pauseIn(pauses, m) && ++n === count) return m;
+  }
+  return end;
+}
+function itemEnd(item){ return realEnd(item.start, item.end, item.pauses); }
 function recurringStatusAt(item, mk){
   if(item.start && mk < item.start) return 'future';
-  if(item.end && mk > item.end) return 'ended';
+  if(item.end && mk > itemEnd(item)) return 'ended';
   if(pauseAt(item, mk)) return 'paused';
   return 'active';
 }
@@ -1443,14 +1464,15 @@ function renderRecurringList(kind){
       meta = '⏸ En pause jusqu’à fin ' + monthShort(p.to);
     } else {
       const parts = [];
-      if(it.end){
-        const left = monthsBetween(mk, it.end);
-        parts.push(left === 1 ? 'Dernier mois' : 'Jusqu’en ' + monthShort(it.end) + ' · encore ' + left + ' mois');
+      const end = itemEnd(it);
+      if(end){
+        const left = activeMonths(mk, end, it.pauses);
+        parts.push(mk === end ? 'Dernier mois' : 'Jusqu’en ' + monthShort(end) + ' · encore ' + left + (isCharge ? ' prélèvements' : ' versements'));
       } else {
         parts.push(it.amounts.length > 1 ? 'Montant au ' + MONTHS[currentMonth.getMonth()] : 'Chaque mois');
       }
       const next = (it.pauses || []).find(p => p.from > mk);
-      if(next && (!it.end || next.from <= it.end)) parts.push('pause en ' + monthShort(next.from));
+      if(next && (!end || next.from <= end)) parts.push('pause en ' + monthShort(next.from));
       meta = parts.join(' · ');
     }
     const amtText = amt === 0 ? fmt(0) : (isCharge ? '−' : '+') + fmt(amt);
@@ -1730,8 +1752,9 @@ function openRecurringSheet(kind, id){
 
   /* Durée : toujours / nombre de mois (compté depuis « Depuis », ou depuis le mois affiché en modification) */
   recDur = item && item.end ? 'limited' : 'always';
-  $('#recMonths').value = item && item.end ? String(Math.max(1, monthsBetween(recDurFrom(), item.end))) : '';
-  $('#recMonthsLabel').textContent = item ? 'Encore combien de mois ?' : 'Pendant combien de mois ?';
+  $('#recMonths').value = item && item.end ? String(Math.max(1, activeMonths(recDurFrom(), itemEnd(item), item.pauses))) : '';
+  $('#recMonthsLabel').textContent = !item ? 'Pendant combien de mois ?'
+    : (isCharge ? 'Encore combien de prélèvements ?' : 'Encore combien de versements ?');
 
   /* Pause : seulement pour un élément existant ; on reprend la pause en cours ou à venir */
   recPauseOrig = item ? ((item.pauses || []).filter(p => p.to >= mk).sort((a,b) => a.from < b.from ? -1 : 1)[0] || null) : null;
@@ -1750,19 +1773,57 @@ function parseMonthsCount(str){
   const n = Number(String(str || '').trim());
   return Number.isInteger(n) && n >= 1 && n <= 600 ? n : 0;
 }
+function recEditingItem(){ return editingRecurringId ? recListFor(recurringKind).find(x => x.id === editingRecurringId) || null : null; }
+function recUnit(){ return recurringKind === 'charge' ? 'prélèvement' : 'versement'; }
+function recPron(){ return recurringKind === 'charge' ? 'elle' : 'il'; }
+/* « de mars 2027 » / « d’avril 2027 » */
+function deMonth(mk){ const s = monthLong(mk); return (/^[aeiouyéèêâîôûh]/i.test(s) ? 'd’' : 'de ') + s; }
 /* Premier mois compté pour la durée. */
 function recDurFrom(){
   const mk = monthKey(currentMonth);
-  const item = editingRecurringId ? recListFor(recurringKind).find(x => x.id === editingRecurringId) : null;
+  const item = recEditingItem();
   if(item) return (item.start && mk < item.start) ? item.start : mk;
   const s = $('#recStart').value;
   return /^\d{4}-\d{2}$/.test(s) ? s : mk;
 }
-/* Dernier mois voulu d'après les champs : '' = toujours, null = nombre de mois invalide. */
-function recDraftEnd(){
-  if(recDur !== 'limited') return '';
-  const n = parseMonthsCount($('#recMonths').value);
-  return n ? addMonthsKey(recDurFrom(), n - 1) : null;
+function recDraftStart(){ const item = recEditingItem(); return item ? item.start : recDurFrom(); }
+
+/* Pauses telles qu'elles seront enregistrées (withDraft=false : sans la pause en cours de saisie). */
+function recDraftPauses(withDraft){
+  const item = recEditingItem();
+  if(!item) return [];
+  const mk = monthKey(currentMonth);
+  let pauses = (item.pauses || []).filter(p => p !== recPauseOrig);
+  if(withDraft){
+    const from = $('#recPauseFrom').value, n = parseMonthsCount($('#recPauseMonths').value);
+    if(recPauseOn && /^\d{4}-\d{2}$/.test(from) && n){
+      const to = addMonthsKey(from, n - 1);
+      pauses = pauses.filter(p => p.to < from || p.from > to);
+      pauses.push({ from, to });
+    } else if(!recPauseOn && recPauseOrig && recPauseOrig.from < mk){
+      pauses.push({ from: recPauseOrig.from, to: addMonthsKey(mk, -1) }); // les mois passés restent en pause
+    }
+  }
+  return pauses.sort((a,b) => a.from < b.from ? -1 : 1);
+}
+
+/* Brouillon de la fiche. base = fin enregistrée (hors pauses) : '' toujours, null nombre invalide.
+   end = dernier mois réel avec les pauses saisies, before = idem sans la pause en cours de saisie. */
+function recDraft(){
+  const pauses = recDraftPauses(true), start = recDraftStart();
+  let base = '';
+  if(recDur === 'limited'){
+    const n = parseMonthsCount($('#recMonths').value);
+    if(!n) base = null;
+    else {
+      const ref = recDurFrom();
+      const done = ref > start ? activeMonths(start, addMonthsKey(ref, -1), pauses) : 0; // déjà prélevés
+      base = addMonthsKey(start, done + n - 1);
+    }
+  }
+  const end = base ? realEnd(start, base, pauses) : base;
+  const before = base ? realEnd(start, base, recDraftPauses(false)) : base;
+  return { pauses, base, end, before };
 }
 
 function renderRecDur(){
@@ -1774,14 +1835,15 @@ function renderRecDur(){
   $('#recMonthsField').hidden = recDur !== 'limited';
   const p = $('#recDurPreview');
   p.classList.remove('bad');
-  const end = recDraftEnd();
-  if(!end){ p.textContent = ''; }
+  const d = recDraft();
+  if(!d.end){ p.textContent = ''; }
   else {
-    const from = recDurFrom(), n = monthsBetween(from, end);
-    const pron = recurringKind === 'charge' ? 'elle' : 'il';
-    p.textContent = n === 1
-      ? 'Seulement en ' + monthLong(from) + ', puis ' + pron + ' s’arrête.'
-      : 'De ' + monthLong(from) + ' à ' + monthLong(end) + ' : ' + n + ' mois, puis ' + pron + ' s’arrête.';
+    const from = recDurFrom(), n = parseMonthsCount($('#recMonths').value);
+    const tail = ', puis ' + recPron() + ' s’arrête.';
+    p.textContent = n === 1 ? 'Seulement en ' + monthLong(d.end) + tail
+      : n === monthsBetween(from, d.end)
+        ? capitalize(deMonth(from)) + ' à ' + monthLong(d.end) + ' : ' + n + ' mois' + tail
+        : n + ' ' + recUnit() + 's ' + deMonth(from) + ' à ' + monthLong(d.end) + ' (la pause repousse la fin)' + tail;
   }
   renderRecPause();
 }
@@ -1791,8 +1853,8 @@ function recPauseProblem(){
   const from = $('#recPauseFrom').value;
   if(!/^\d{4}-\d{2}$/.test(from)) return 'Choisis le mois où commence la pause.';
   if(!parseMonthsCount($('#recPauseMonths').value)) return 'Indique pendant combien de mois (1 ou plus).';
-  const end = recDraftEnd();
-  if(end && from > end) return 'La pause commencerait après le dernier mois (' + monthLong(end) + ').';
+  const d = recDraft();
+  if(d.before && from > d.before) return 'La pause commencerait après le dernier mois (' + monthLong(d.before) + ').';
   return null;
 }
 
@@ -1815,10 +1877,12 @@ function renderRecPause(){
   const problem = recPauseProblem();
   if(problem){ p.textContent = problem; p.classList.add('bad'); return; }
   const from = $('#recPauseFrom').value, n = parseMonthsCount($('#recPauseMonths').value);
-  const to = addMonthsKey(from, n - 1), back = addMonthsKey(to, 1), end = recDraftEnd();
+  const to = addMonthsKey(from, n - 1), back = addMonthsKey(to, 1), d = recDraft();
   const verb = recurringKind === 'charge' ? 'Pas déduite' : 'Pas compté';
-  p.textContent = (n === 1 ? verb + ' en ' + monthLong(from) : verb + ' de ' + monthLong(from) + ' à ' + monthLong(to) + ' (' + n + ' mois)')
-    + ((end && back > end) ? ', puis ' + (recurringKind === 'charge' ? 'elle' : 'il') + ' s’arrête.' : ', reprend en ' + monthLong(back) + '.');
+  p.textContent = (n === 1 ? verb + ' en ' + monthLong(from) : verb + ' ' + deMonth(from) + ' à ' + monthLong(to) + ' (' + n + ' mois)')
+    + ', reprend en ' + monthLong(back) + '.'
+    + ((d.end && d.before && d.end !== d.before)
+      ? ' Fin repoussée : dernier ' + recUnit() + ' en ' + monthLong(d.end) + ' au lieu ' + deMonth(d.before) + '.' : '');
 }
 
 $('#recDur').addEventListener('click', e => {
@@ -1829,13 +1893,14 @@ $('#recDur').addEventListener('click', e => {
   if(recDur === 'limited' && !$('#recMonths').value) $('#recMonths').focus();
 });
 ['#recMonths', '#recStart'].forEach(s => $(s).addEventListener('input', renderRecDur));
-['#recPauseFrom', '#recPauseMonths'].forEach(s => $(s).addEventListener('input', renderRecPause));
+// La pause change la fin réelle : on redessine aussi l'aperçu de durée (renderRecDur appelle renderRecPause)
+['#recPauseFrom', '#recPauseMonths'].forEach(s => $(s).addEventListener('input', renderRecDur));
 $('#recPauseStart').addEventListener('click', () => {
   recPauseOn = true;
   if(!recPauseOrig){ $('#recPauseFrom').value = recDurFrom(); $('#recPauseMonths').value = '1'; }
-  renderRecPause();
+  renderRecDur();
 });
-$('#recPauseStop').addEventListener('click', () => { recPauseOn = false; renderRecPause(); });
+$('#recPauseStop').addEventListener('click', () => { recPauseOn = false; renderRecDur(); });
 
 $('#addChargeBtn').addEventListener('click', () => openRecurringSheet('charge'));
 $('#addIncomeBtn').addEventListener('click', () => openRecurringSheet('income'));
@@ -1864,9 +1929,9 @@ $('#recForm').addEventListener('submit', e => {
 
   if(!name) return showErr('Donne un nom.');
   if(!isFinite(amount) || amount < 0) return showErr('Montant invalide.');
-  const end = recDraftEnd();
-  if(end === null) return showErr('Indique le nombre de mois (1 ou plus), ou choisis « Toujours ».');
   if(recPauseOn){ const pb = recPauseProblem(); if(pb) return showErr(pb); }
+  const d = recDraft(), end = d.base;
+  if(end === null) return showErr('Indique le nombre de mois (1 ou plus), ou choisis « Toujours ».');
 
   const list = recListFor(recurringKind);
   if(editingRecurringId){
@@ -1876,19 +1941,8 @@ $('#recForm').addEventListener('submit', e => {
       // Le montant ne change qu'à partir de ce mois, et seulement s'il a vraiment changé
       if(Math.abs(recurringBaseAt(item, mk) - amount) > 0.001) setRecurringAmount(item, mk, Math.round(amount * 100) / 100);
       if(end) item.end = end; else delete item.end;
-      // Pause : on remplace celle en cours / à venir par ce qui est saisi
-      let pauses = (item.pauses || []).filter(p => p !== recPauseOrig);
-      if(recPauseOrig && !recPauseOn && recPauseOrig.from < mk){
-        pauses.push({ from: recPauseOrig.from, to: addMonthsKey(mk, -1) }); // les mois passés restent en pause
-      }
-      if(recPauseOn){
-        const from = $('#recPauseFrom').value;
-        const to = addMonthsKey(from, parseMonthsCount($('#recPauseMonths').value) - 1);
-        pauses = pauses.filter(p => p.to < from || p.from > to);
-        pauses.push({ from, to });
-      }
-      pauses.sort((a,b) => a.from < b.from ? -1 : 1);
-      if(pauses.length) item.pauses = pauses; else delete item.pauses;
+      // Pause : celle en cours / à venir est remplacée par ce qui est saisi
+      if(d.pauses.length) item.pauses = d.pauses; else delete item.pauses;
     }
   } else {
     let start = $('#recStart').value;
