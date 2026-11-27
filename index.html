@@ -203,11 +203,15 @@
   .field{margin-bottom:14px;}
   .field label{display:block;font-size:12px;color:var(--ink-soft);margin-bottom:6px;}
   .field input,.field select{
-    width:100%;padding:12px 13px;border-radius:10px;border:1px solid var(--line);
+    width:100%;min-width:0;height:48px;padding:12px 13px;border-radius:10px;border:1px solid var(--line);
     background:var(--card);font:inherit;font-size:16px;color:var(--ink);
   }
+  /* iOS Safari : les champs date/mois ont sinon leur propre largeur et hauteur et débordent */
+  .field input[type="date"],.field input[type="month"]{-webkit-appearance:none;appearance:none;display:block;line-height:22px;}
+  .field input::-webkit-date-and-time-value{text-align:left;margin:0;}
   .field input:focus,.field select:focus{outline:none;border-color:var(--green);}
-  .row-2{display:grid;grid-template-columns:1fr 1fr;gap:10px;}
+  .row-2{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px;}
+  .row-2 > .field{min-width:0;}
 
   .type-toggle{display:flex;gap:4px;background:var(--paper);border:1px solid var(--line);border-radius:10px;padding:3px;}
   .type-toggle button{flex:1;border:none;background:none;padding:9px 6px;border-radius:8px;font:inherit;font-size:13.5px;font-weight:500;color:var(--ink-soft);cursor:pointer;}
