@@ -512,12 +512,20 @@
       <label id="recDurLabel">Durée</label>
       <div class="type-toggle" id="recDur" role="group" aria-labelledby="recDurLabel">
         <button type="button" data-dur="always" class="active">Toujours</button>
-        <button type="button" data-dur="limited">Nombre de mois</button>
+        <button type="button" data-dur="limited">Durée limitée</button>
       </div>
     </div>
-    <div class="field" id="recMonthsField" hidden>
-      <label for="recMonths" id="recMonthsLabel">Pendant combien de mois ?</label>
-      <input type="text" id="recMonths" inputmode="numeric" pattern="[0-9]*" autocomplete="off" placeholder="Ex : 12">
+    <div id="recMonthsField" hidden>
+      <div class="row-2">
+        <div class="field">
+          <label for="recMonths" id="recMonthsLabel">Nombre de mois</label>
+          <input type="text" id="recMonths" inputmode="numeric" pattern="[0-9]*" autocomplete="off" placeholder="Ex : 12">
+        </div>
+        <div class="field">
+          <label for="recEndMonth">Dernier mois</label>
+          <input type="month" id="recEndMonth">
+        </div>
+      </div>
     </div>
     <p class="sal-preview" id="recDurPreview" aria-live="polite"></p>
     <div class="rec-pause" id="recPauseBox" hidden>
@@ -1753,8 +1761,9 @@ function openRecurringSheet(kind, id){
   /* Durée : toujours / nombre de mois (compté depuis « Depuis », ou depuis le mois affiché en modification) */
   recDur = item && item.end ? 'limited' : 'always';
   $('#recMonths').value = item && item.end ? String(Math.max(1, activeMonths(recDurFrom(), itemEnd(item), item.pauses))) : '';
-  $('#recMonthsLabel').textContent = !item ? 'Pendant combien de mois ?'
-    : (isCharge ? 'Encore combien de prélèvements ?' : 'Encore combien de versements ?');
+  $('#recMonthsLabel').textContent = !item ? 'Nombre de mois' : (isCharge ? 'Prélèvements restants' : 'Versements restants');
+  $('#recEndMonth').value = '';
+  recLastEdited = 'months';
 
   /* Pause : seulement pour un élément existant ; on reprend la pause en cours ou à venir */
   recPauseOrig = item ? ((item.pauses || []).filter(p => p.to >= mk).sort((a,b) => a.from < b.from ? -1 : 1)[0] || null) : null;
@@ -1768,6 +1777,7 @@ function openRecurringSheet(kind, id){
 }
 
 let recDur = 'always', recPauseOrig = null, recPauseOn = false;
+let recLastEdited = 'months'; // case de durée modifiée en dernier : 'months' (nombre) ou 'end' (dernier mois)
 
 function parseMonthsCount(str){
   const n = Number(String(str || '').trim());
@@ -1826,7 +1836,9 @@ function recDraft(){
   return { pauses, base, end, before };
 }
 
-function renderRecDur(){
+/* keepEnd === true : ne pas réécrire la case « Dernier mois » (on est en train de la changer). */
+function renderRecDur(keepEnd){
+  keepEnd = keepEnd === true; // (appelée aussi directement comme écouteur d'événement)
   $$('#recDur button').forEach(b => {
     const on = b.dataset.dur === recDur;
     b.classList.toggle('active', on);
@@ -1836,7 +1848,17 @@ function renderRecDur(){
   const p = $('#recDurPreview');
   p.classList.remove('bad');
   const d = recDraft();
-  if(!d.end){ p.textContent = ''; }
+  // Les deux cases restent d'accord : le dernier mois suit le nombre (sauf pendant qu'on le choisit)
+  const endEl = $('#recEndMonth');
+  if(d.end){ if(!keepEnd) endEl.value = d.end; }
+  else if(recLastEdited === 'months') endEl.value = '';
+  if(!d.end){
+    const v = endEl.value;
+    if(recDur === 'limited' && recLastEdited === 'end' && /^\d{4}-\d{2}$/.test(v)){
+      p.textContent = 'Le dernier mois doit être ' + monthLong(recDurFrom()) + ' ou après.';
+      p.classList.add('bad');
+    } else p.textContent = '';
+  }
   else {
     const from = recDurFrom(), n = parseMonthsCount($('#recMonths').value);
     const tail = ', puis ' + recPron() + ' s’arrête.';
@@ -1892,7 +1914,16 @@ $('#recDur').addEventListener('click', e => {
   renderRecDur();
   if(recDur === 'limited' && !$('#recMonths').value) $('#recMonths').focus();
 });
-['#recMonths', '#recStart'].forEach(s => $(s).addEventListener('input', renderRecDur));
+$('#recMonths').addEventListener('input', () => { recLastEdited = 'months'; renderRecDur(); });
+$('#recStart').addEventListener('input', renderRecDur);
+/* Dernier mois choisi directement : on en déduit le nombre de prélèvements (mois en pause non comptés) */
+$('#recEndMonth').addEventListener('input', () => {
+  recLastEdited = 'end';
+  const v = $('#recEndMonth').value, from = recDurFrom();
+  const n = /^\d{4}-\d{2}$/.test(v) && v >= from ? activeMonths(from, v, recDraftPauses(true)) : 0;
+  $('#recMonths').value = n ? String(n) : '';
+  renderRecDur(true);
+});
 // La pause change la fin réelle : on redessine aussi l'aperçu de durée (renderRecDur appelle renderRecPause)
 ['#recPauseFrom', '#recPauseMonths'].forEach(s => $(s).addEventListener('input', renderRecDur));
 $('#recPauseStart').addEventListener('click', () => {
@@ -1931,7 +1962,7 @@ $('#recForm').addEventListener('submit', e => {
   if(!isFinite(amount) || amount < 0) return showErr('Montant invalide.');
   if(recPauseOn){ const pb = recPauseProblem(); if(pb) return showErr(pb); }
   const d = recDraft(), end = d.base;
-  if(end === null) return showErr('Indique le nombre de mois (1 ou plus), ou choisis « Toujours ».');
+  if(end === null) return showErr('Indique un nombre de mois ou le dernier mois, ou choisis « Toujours ».');
 
   const list = recListFor(recurringKind);
   if(editingRecurringId){
