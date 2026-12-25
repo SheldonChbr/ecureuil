@@ -646,6 +646,7 @@
     <details class="sync-help">
       <summary>Comment créer la clé ?</summary>
       <ol>
+        <li>La première fois : crée un compte sur github.com, puis un dépôt nommé <strong>ecureuil-sauvegarde</strong> (bouton <em>+</em> → <em>New repository</em>) en choisissant <em>Private</em>.</li>
         <li>Sur github.com : ta photo → <em>Settings</em> → <em>Developer settings</em> → <em>Personal access tokens</em> → <em>Fine-grained tokens</em> → <em>Generate new token</em>.</li>
         <li>Nom : « Écureuil ». Expiration : la plus longue possible.</li>
         <li><em>Repository access</em> → <em>Only select repositories</em> → <strong>ecureuil-sauvegarde</strong>.</li>
@@ -906,8 +907,11 @@ function probeStorage(){
    La clé (jeton GitHub) est rangée à part de l'état : elle n'est ni exportée ni sauvegardée,
    et n'est envoyée qu'à api.github.com. Chaque envoi est un commit : GitHub garde l'historique. */
 const SYNC_KEY = 'ecureuil-sync';
-const SYNC_OWNER = 'SheldonChbr', SYNC_REPO = 'ecureuil-sauvegarde', SYNC_PATH = 'budget.json';
-const GH_API = 'https://api.github.com/repos/' + SYNC_OWNER + '/' + SYNC_REPO;
+const SYNC_REPO = 'ecureuil-sauvegarde', SYNC_PATH = 'budget.json';
+/* Le compte GitHub est celui à qui appartient la clé : chaque personne sauvegarde chez elle.
+   Les réglages enregistrés avant ce changement n'ont pas de « owner » : c'était ce compte-ci. */
+const SYNC_LEGACY_OWNER = 'SheldonChbr';
+const GH_API = 'https://api.github.com';
 const SYNC_DELAY = 3000;
 const DAY_MS = 24 * 3600 * 1000;
 
@@ -950,8 +954,8 @@ function syncSnapshot(){
   return JSON.stringify(copy, null, 2);
 }
 
-async function gh(path, token, method, body){
-  const res = await fetch(GH_API + path, {
+async function ghFetch(url, token, method, body){
+  const res = await fetch(url, {
     method: method || 'GET',
     cache: 'no-store',
     headers: Object.assign({
@@ -965,6 +969,10 @@ async function gh(path, token, method, body){
   try{ data = await res.json(); }catch(e){}
   return { status: res.status, data };
 }
+/* Appel dans le dépôt de sauvegarde du compte « owner ». */
+function gh(owner, path, token, method, body){
+  return ghFetch(GH_API + '/repos/' + encodeURIComponent(owner) + '/' + SYNC_REPO + path, token, method, body);
+}
 function ghError(status){
   if(status === 401) return 'Clé refusée par GitHub (invalide ou expirée) : recrée une clé et réactive la sauvegarde.';
   if(status === 403 || status === 404) return 'Cette clé n’a pas accès au dépôt privé « ' + SYNC_REPO + ' », ou il n’existe pas.';
@@ -972,22 +980,25 @@ function ghError(status){
 }
 
 /* Lit la sauvegarde distante : null s'il n'y en a pas encore. */
-async function readRemote(token){
-  const r = await gh('/contents/' + SYNC_PATH, token);
+async function readRemote(owner, token){
+  const r = await gh(owner, '/contents/' + SYNC_PATH, token);
   if(r.status === 404) return null;
   if(r.status !== 200 || !r.data) throw new Error(ghError(r.status));
   let data = null;
   try{ data = JSON.parse(b64decode(r.data.content || '')); }catch(e){}
   return { sha: r.data.sha, data };
 }
-/* Vérifie la clé et que le dépôt est bien privé, puis lit la sauvegarde existante. */
+/* Trouve le compte de la clé, vérifie que le dépôt est bien privé, puis lit la sauvegarde existante. */
 async function syncProbe(token){
-  const repo = await gh('', token);
+  const user = await ghFetch(GH_API + '/user', token);
+  if(user.status !== 200 || !user.data || !user.data.login) throw new Error(ghError(user.status));
+  const owner = user.data.login;
+  const repo = await gh(owner, '', token);
   if(repo.status !== 200) throw new Error(ghError(repo.status));
   if(!repo.data || repo.data.private !== true){
     throw new Error('Le dépôt « ' + SYNC_REPO + ' » est public : passe-le en privé avant d’y sauvegarder ton budget.');
   }
-  return readRemote(token);
+  return { owner, remote: await readRemote(owner, token) };
 }
 
 function scheduleSync(){
@@ -1014,11 +1025,12 @@ async function pushSync(){
     obj.backupAt = Date.now();
     const content = b64encode(JSON.stringify(obj, null, 2));
     const message = 'Sauvegarde du ' + new Date().toLocaleString('fr-FR');
-    const put = sha => gh('/contents/' + SYNC_PATH, s.token, 'PUT', JSON.stringify(Object.assign({ message, content }, sha ? { sha } : {})));
+    const owner = s.owner || SYNC_LEGACY_OWNER;
+    const put = sha => gh(owner, '/contents/' + SYNC_PATH, s.token, 'PUT', JSON.stringify(Object.assign({ message, content }, sha ? { sha } : {})));
     let r = await put(s.sha);
     if(r.status === 409 || r.status === 422){
       /* La version distante n'est pas celle qu'on croyait : on relit son identifiant et on réessaie. */
-      const remote = await readRemote(s.token);
+      const remote = await readRemote(owner, s.token);
       r = await put(remote ? remote.sha : null);
     }
     if(r.status === 200 || r.status === 201){
@@ -2194,9 +2206,9 @@ function remoteLabel(remote){
 }
 
 /* restore = true : ce téléphone reprend la sauvegarde GitHub ; false : ce téléphone l'écrase. */
-function activateSync(token, remote, restore){
+function activateSync(owner, token, remote, restore){
   clearTimeout(syncTimer);
-  sync = { token, sha: remote ? remote.sha : null, dirty: false, lastHash: null, lastSyncAt: null, lastError: null, activatedAt: Date.now() };
+  sync = { owner, token, sha: remote ? remote.sha : null, dirty: false, lastHash: null, lastSyncAt: null, lastError: null, activatedAt: Date.now() };
   if(restore && remote && remote.data){
     const view = currentView;
     state = migrate(remote.data);
@@ -2227,9 +2239,9 @@ $('#syncForm').addEventListener('submit', async e => {
   const btn = $('#saveSync');
   btn.disabled = true; btn.textContent = 'Vérification…';
   err.classList.remove('show');
-  let remote;
+  let owner, remote;
   try{
-    remote = await syncProbe(token);
+    ({ owner, remote } = await syncProbe(token));
   }catch(ex){
     btn.disabled = false; btn.textContent = 'Activer';
     return showErr(ex instanceof TypeError ? 'Impossible de joindre GitHub : vérifie ta connexion.' : ex.message);
@@ -2237,32 +2249,32 @@ $('#syncForm').addEventListener('submit', async e => {
   btn.disabled = false; btn.textContent = 'Activer';
   closeSheet($('#syncSheet'));
 
-  if(!remote){ activateSync(token, null, false); return; }
+  if(!remote){ activateSync(owner, token, null, false); return; }
   if(!remote.data){
     askConfirm('La sauvegarde trouvée sur GitHub est illisible. La remplacer par les données de ce téléphone ?',
-      () => activateSync(token, remote, false), { confirmLabel:'Remplacer' });
+      () => activateSync(owner, token, remote, false), { confirmLabel:'Remplacer' });
     return;
   }
   const { n, when } = remoteLabel(remote);
   askConfirm('Une sauvegarde' + when + ' existe déjà sur GitHub (' + n + ' dépense' + (n > 1 ? 's' : '') + '). Ce téléphone en a '
       + state.expenses.length + '. Laquelle garder ? L’autre version restera dans l’historique GitHub.',
-    () => activateSync(token, remote, true),
-    { confirmLabel:'Restaurer GitHub', cancelLabel:'Garder ce téléphone', onNo: () => activateSync(token, remote, false) });
+    () => activateSync(owner, token, remote, true),
+    { confirmLabel:'Restaurer GitHub', cancelLabel:'Garder ce téléphone', onNo: () => activateSync(owner, token, remote, false) });
 });
 
 $('#syncRestoreBtn').addEventListener('click', async () => {
   if(!sync) return;
-  const token = sync.token;
+  const token = sync.token, owner = sync.owner || SYNC_LEGACY_OWNER;
   let remote;
   try{
-    remote = await readRemote(token);
+    remote = await readRemote(owner, token);
   }catch(ex){
     return showToast(ex instanceof TypeError ? 'Impossible de joindre GitHub : vérifie ta connexion.' : ex.message);
   }
   if(!remote || !remote.data) return showToast('Aucune sauvegarde lisible sur GitHub pour l’instant.');
   const { n, when } = remoteLabel(remote);
   askConfirm('Remplacer les données de ce téléphone par la sauvegarde GitHub' + when + ' (' + n + ' dépense' + (n > 1 ? 's' : '') + ') ?', () => {
-    activateSync(token, remote, true);
+    activateSync(owner, token, remote, true);
     closeSheet($('#settingsSheet'));
   }, { confirmLabel:'Restaurer' });
 });
